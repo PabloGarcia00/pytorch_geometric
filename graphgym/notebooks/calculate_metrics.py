@@ -773,6 +773,13 @@ def parse_args() -> argparse.Namespace:
              "cost for the hundreds of other, already-fast-on-CPU runs. Default: "
              "no filter, scores everything (unchanged behavior).",
     )
+    parser.add_argument(
+        "--seeds", type=str, default=None,
+        help="Comma-separated seed list (e.g. '1,2') -- only score these seed "
+             "directories, leaving every other seed's existing rows untouched "
+             "(the merge is keyed on sweep/run_name/seed). Default: all seeds "
+             "(unchanged behavior).",
+    )
     return parser.parse_args()
 
 
@@ -791,6 +798,11 @@ if __name__ == "__main__":
         print(
             f"--run-name-glob {args.run_name_glob!r}: {len(manifest)} runs match"
         )
+
+    if args.seeds:
+        wanted = {int(x) for x in args.seeds.split(",")}
+        manifest = manifest[manifest["seed"].isin(wanted)]
+        print(f"--seeds {sorted(wanted)}: {len(manifest)} runs match")
 
     records = []
     household_records = []

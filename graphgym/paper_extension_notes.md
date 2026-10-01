@@ -456,6 +456,64 @@ hypothetical design.
 
 ---
 
+## Time-axis sweep: 15-min / 5-min / pseudo 1-min inference (planned design)
+
+```
+TIME-AXIS SWEEP  (7 archs: CVAE, LSTM, GNN, MLP, Linear, SVR, KNN)
+│
+├── A. 15-min resolution ........................ DONE
+│       train @15-min -> infer @15-min
+│
+├── B. 5-min resolution ......................... seed 0 DONE
+│   │   train @5-min (seq_len=288)               seeds 1,2 TODO (all 7 archs)
+│   │
+│   └── 5-min checkpoint (seed s)  ── FROZEN MASTER, never modified
+│           │
+│           ├── copy 1 ──> C1. PSEUDO 1-MIN, FROZEN WEIGHTS
+│           │        │      no retraining; 5-min-optimised params
+│           │        │      input: mixed window (283x5-min + 5x1-min)
+│           │        │      predict every 1-min tick
+│           │        │      score at 5-min-aligned ticks (true PV only there)
+│           │        │      -> "how robust is 5-min training to 1-min input?"
+│           │        │
+│           │        └── (already built: streaming_harness.py,
+│           │             cadence_robustness_eval_real.py; needs all 7 archs
+│           │             + seeds 1,2)
+│           │
+│           └── copy 2 ──> C2. PSEUDO 1-MIN + ONLINE FINE-TUNING
+│                    │      same mixed-window input, weights adapt
+│                    │
+│                    ├── every 5th tick (true PV arrives):
+│                    │      1. compute loss vs true PV
+│                    │      2. fine-tune step(s) on recent window(s)
+│                    │      3. updated weights used for next 1-min ticks
+│                    │
+│                    ├── knobs: which params (all / head-only / LayerNorm),
+│                    │          lr, steps per update, replay buffer size
+│                    │
+│                    └── score at 5-min ticks, using PRE-update prediction
+│                        (predict -> reveal truth -> update; no leakage)
+│                        -> "does adapting recover the cadence-mismatch gap?"
+│
+└── C. Pseudo 1-min (both variants)  ─────────── compared against A and B
+
+METRICS PER LEAF: RMSE / NRMSE / R2 / Coverage  (+ latency P50/95/99 for C1, C2)
+RESULT TABLE:  arch x {15-min, 5-min, 1-min frozen, 1-min finetuned} x seed
+```
+
+Design notes:
+- **Fine-tuning leakage**: for C2, each prediction must be made before that tick's true PV is used
+  for the update (prequential evaluation). Otherwise the fine-tuned numbers are inflated.
+- **Fine-tuning applicability**: only gradient-trained models (CVAE, LSTM, GNN, MLP, Linear, SVR
+  heads) can be fine-tuned. KNN has no weights, so its C2 analogue is to grow the reference set.
+  Linear and SVR are per-node, so they can only use the training-population households.
+- **Cost**: CVAE and LSTM are the slow ones. Fine-tuning every 5th tick on CPU at ~15 s per batch
+  may not meet the real-time budget, so C2 probably needs a GPU or a head-only update.
+- **Seeds**: C1 and C2 both need the seed 1 and 2 checkpoints from B, so those runs block the
+  full table.
+
+---
+
 ## Open items to confirm before the training-setup section is final
 
 \needinfo{
