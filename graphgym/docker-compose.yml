@@ -1,0 +1,32 @@
+services:
+  pv-disaggregation:
+    build: .
+    image: pv-disaggregation:latest
+    restart: unless-stopped
+    # No "ports:" here -- only reachable via the caddy proxy below, so
+    # basic auth can't be bypassed by hitting this container's port directly.
+    volumes:
+      # Persist the SQLite read-through cache across container restarts --
+      # avoids re-fetching already-covered date ranges from the live API.
+      - ./deploy/data:/app/deploy/data
+      # Secret, supplied at runtime -- never baked into the image (see
+      # Dockerfile / .dockerignore). Matches how
+      # fetch_datahub.load_api_key() already reads it: a file, not an
+      # env var, so no code change needed.
+      - ./deploy/.env:/app/deploy/.env:ro
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "8501:8080"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - pv-disaggregation
+
+volumes:
+  caddy_data:
+  caddy_config:
