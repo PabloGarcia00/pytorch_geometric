@@ -28,7 +28,13 @@ def set_cfg_baseline(cfg):
     cfg.baseline.cvae_solar_weight = 1.0
     cfg.baseline.cvae_gate_weight = 1.0
     cfg.baseline.cvae_kl_weight = 0.1
-    cfg.baseline.cvae_daytime_threshold = 0.005
+    # 0.005 (fraction of fitted minmax pv range) was an outlier-derived value
+    # -- it worked out to ~245W, ~5x the 50W floor the EDA repo's own
+    # SOLAR_THRESHOLD_W uses for "is the inverter generating". 0.0010187449
+    # is the fraction that equals 50W on the reference single/15-min pv
+    # scale (datasets/earne_cvae, range 49080W) -- recompute if that
+    # dataset cache's fitted pv range ever changes.
+    cfg.baseline.cvae_daytime_threshold = 0.0010187449
     cfg.baseline.cvae_pv_eps = 0.001
     # 0/1 = disabled: eval decodes a single deterministic z=mu_z and derives
     # quantiles analytically from its Normal/Beta heads (original behavior).

@@ -53,6 +53,14 @@ class DisaggregationMetrics:
     @classmethod
     def rmse_maxnorm(cls, t, p, mask):
         t, p = cls._prep(t, p, mask)
+        # np.max raises (no identity) on an empty array, unlike np.mean which
+        # degrades to NaN -- every sibling metric here already NaNs out on a
+        # zero-valid-sample household/window, so match that instead of
+        # crashing the whole run (first hit: coverage_eval_cvae_suboptimal
+        # under the 50W daytime threshold, where at least one household has
+        # zero valid daytime timesteps in its val+test window).
+        if t.size == 0:
+            return np.nan
         return np.sqrt(np.mean((p - t) ** 2)) / np.max(t)
 
     @classmethod

@@ -258,24 +258,50 @@ def run_population(population: str, suffix: str) -> list[str]:
     evaluate(D, resA, f"{population} A: clear-sky ref")
     resA["generation"].to_parquet(OUT / f"pred_generation{suffix}_clearsky.parquet")
 
-    # ---- Run B: constructed per-zip reference ratio (export vs theoretical) ----
-    log(f"[{population}] RUN B: constructed reference from average export")
-    # theoretical (clear-sky) generation per area from run A's fitted geometry:
-    # ratio = area-avg actual export / area-avg clear-sky generation, clipped [0,1]
+    # ---- Run B: fleet-wide LEAVE-ONE-OUT reference (export vs theoretical) ----
+    # Our 2-digit-zip areas are too sparse (23/62 seen, 19/50 heldout users sit
+    # alone in their area -- see sundael_transfer/README.md) for a per-area
+    # average to be anything but self-referential: with 1 member, "area avg
+    # export" IS that household's own export, leaking its own answer back in
+    # as its "independent" weather reference. Even multi-member areas aren't
+    # clean (a 2-member area is 50% self). To steelman Sundael fairly -- give
+    # it the best proxy for the dense-per-postal-code reference it's designed
+    # around, given what this dataset can actually support -- pool the ratio
+    # across the WHOLE population instead of per zip, and explicitly exclude
+    # each household from its own reference (leave-one-out), so a household
+    # is at most 1/(N-1) of its own "independent" signal, never the whole of
+    # it. NL is small enough that fleet-wide irradiance correlation is a
+    # reasonable stand-in for a true external reference, which we don't have.
+    log(f"[{population}] RUN B: fleet-wide leave-one-out reference "
+        f"(not per-zip -- see note above)")
     genA = resA["generation"]
+    n_users = len(keep_users)
+    sum_export = net_gen.loc[keep_users].sum(axis=0)
+    sum_theo = genA.loc[keep_users].sum(axis=0)
     ref_rows = {}
-    for area in areas:
-        members = [u for u in keep_users if area_mapping[u] == area]
-        avg_export = net_gen.loc[members].mean(axis=0)
-        avg_theo = genA.loc[members].mean(axis=0)
-        ratio = (avg_export / avg_theo.replace(0, np.nan)).clip(0, 1).fillna(0)
-        ref_rows[area] = ratio.values
-    pv_ratioB = pd.DataFrame(ref_rows, index=D["ts"]).T  # [areas x ts]
+    for u in keep_users:
+        loo_export = (sum_export - net_gen.loc[u]) / (n_users - 1)
+        loo_theo = (sum_theo - genA.loc[u]) / (n_users - 1)
+        ratio = (loo_export / loo_theo.replace(0, np.nan)).clip(0, 1).fillna(0)
+        ref_rows[u] = ratio.values
+    pv_ratioB = pd.DataFrame(ref_rows, index=D["ts"]).T  # [users x ts] -- one "area" per user
+
+    # Each household is now its own "area" (so the ratio above is looked up
+    # per-household, not shared across zip-mates), but still carries its real
+    # zipcode's lat/lon for the solar-position geometry.
+    area_mapping_B = {u: u for u in keep_users}
+    area_latlon_B = pd.DataFrame(
+        {
+            "latitude": [area_latlon.loc[area_mapping[u], "latitude"] for u in keep_users],
+            "longitude": [area_latlon.loc[area_mapping[u], "longitude"] for u in keep_users],
+        },
+        index=keep_users,
+    )
 
     pvB = PVDisaggregator(
         pv_ratio=pv_ratioB,
-        area_mapping=area_mapping,
-        area_latlon=area_latlon,
+        area_mapping=area_mapping_B,
+        area_latlon=area_latlon_B,
         temperature=temperature,
         config=config,
     )

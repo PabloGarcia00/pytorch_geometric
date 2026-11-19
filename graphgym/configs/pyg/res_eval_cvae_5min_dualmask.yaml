@@ -50,7 +50,7 @@ baseline:
   cvae_solar_weight: 1.0
   cvae_gate_weight: 1.0
   cvae_kl_weight: 0.1
-  cvae_daytime_threshold: 0.005
+  cvae_daytime_threshold: 0.0010162602  # == 50W (datasets/earne_cvae_dual_physmask_5min pv range 49200W)
   cvae_pv_eps: 0.001
 earne_data:
   graph_mode: spatial_knn

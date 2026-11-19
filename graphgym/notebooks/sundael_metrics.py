@@ -65,6 +65,8 @@ SEED = 0
 # config intent in both tables (as held_out_metrics.py records it too), not
 # the population being scored.
 SUNDAEL_STRAT = {
+    "project": "disaggregation",  # matches calculate_metrics._classify_project: not
+                                   # tstr_trts_eval or resolution_eval, so disaggregation
     "model_type": "sundael",
     "node_encoder_name": None,
     "head_name": None,

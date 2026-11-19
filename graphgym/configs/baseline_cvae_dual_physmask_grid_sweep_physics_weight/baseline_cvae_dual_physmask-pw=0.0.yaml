@@ -1,5 +1,5 @@
 baseline:
-  cvae_daytime_threshold: 0.005
+  cvae_daytime_threshold: 0.0010187449  # == 50W (datasets/earne_cvae_dual_physmask pv range 49080W)
   cvae_decoder_dim: 64
   cvae_dropout: 0.1
   cvae_gate_weight: 1.0

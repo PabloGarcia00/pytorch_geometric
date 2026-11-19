@@ -69,6 +69,22 @@ def _parse_run_tag(run_name: str) -> dict:
     return tag
 
 
+def _classify_project(sweep: str, run_name: str) -> str:
+    """Which research project a run belongs to -- the TSTR/TRTS synthetic-data
+    protocol (tstr_trts_eval) and the plain single-read resolution ablation
+    (res_eval_*_{5min,30min,60min}, NOT the _dualmask cell) are the SSMD
+    (synthetic smart meter data) validation project, a separate effort from
+    PV disaggregation proper; every other sweep is disaggregation. Needed
+    because both projects' runs currently live in the same results/ tree and
+    the same metrics_*.csv files, with no other field distinguishing them --
+    see paper_extension_notes.md for the project split this mirrors.
+    """
+    if sweep == "tstr_trts_eval":
+        return "ssmd_validation"
+    if sweep == "resolution_eval" and "_dualmask" not in run_name:
+        return "ssmd_validation"
+    return "disaggregation"
+
 
 # Flat, one-level results_root/<run>/config.yaml families (no separate sweep
 # directory, unlike the <sweep>/<run>/ grid-sweep runs) -- each gets a
@@ -84,6 +100,14 @@ _FLAT_SWEEP_GLOBS = {
     "tstr_*": "tstr_trts_eval",  # results/tstr_{energydiff,faraday,guide_vae} +
     # results/tstr_trts_<model>_* grid (all start with "tstr_", so this one
     # glob covers both without double-counting — disjoint from "trts_*")
+    # Bare, no-ablation-suffix CVAE baselines -- same flat one-level shape as
+    # the families above, just missing from this list until now (discovered
+    # while rescoring post-50W-threshold-fix; these have complete 3-seed
+    # results on disk and were never previously scorable by this script).
+    "baseline_cvae": "baseline_default",
+    "baseline_cvae_dual": "baseline_default",
+    "baseline_cvae_dual_nomask": "baseline_default",
+    "baseline_cvae_nomask": "baseline_default",
 }
 
 
@@ -167,13 +191,15 @@ def discover_manifest(results_root: Path | str = RESULTS_ROOT) -> pd.DataFrame:
             test_stats = _load_last_stats(seed_dir / "test" / "stats.json")
             val_stats = _load_last_stats(seed_dir / "val" / "stats.json")
 
+            sweep_label = (
+                _flat_sweep_label(run_dir)
+                if run_dir.parent == results_root
+                else run_dir.parent.name
+            )
             records.append(
                 {
-                    "sweep": (
-                        _flat_sweep_label(run_dir)
-                        if run_dir.parent == results_root
-                        else run_dir.parent.name
-                    ),
+                    "sweep": sweep_label,
+                    "project": _classify_project(sweep_label, run_dir.name),
                     "run_name": run_dir.name,
                     **_parse_run_tag(run_dir.name),
                     "seed": int(seed_dir.name),
@@ -239,6 +265,7 @@ def discover_manifest(results_root: Path | str = RESULTS_ROOT) -> pd.DataFrame:
 # held_out_metrics.py's equivalents), so a result table can be stratified
 # on any of these without a manual join back to the manifest.
 STRAT_COLUMNS = [
+    "project",  # 'disaggregation' vs 'ssmd_validation' -- see _classify_project()
     "model_type",
     "node_encoder_name",  # only informative when model_type == 'earne_network' (GNN/LSTM/MLP)
     "head_name",  # only informative when model_type == 'earne_network' -- see discover_manifest()
@@ -335,7 +362,18 @@ def disaggregate_test_set(
     # CPU-only masking unless pinned here too. Left unpinned, concurrent
     # baseline_knn workers all reach for the same physical GPU and OOM it,
     # taking down the whole ProcessPoolExecutor via BrokenProcessPool.
-    cfg.baseline.knn_cache_device = cfg.accelerator
+    #
+    # Only downgrade to CPU, never upgrade to CUDA: some configs pin
+    # knn_cache_device: cpu explicitly in their yaml because that specific
+    # population/resolution's feature cache doesn't fit in one GPU's memory
+    # even alone (confirmed via a real OOM at res_eval_knn_5min and again at
+    # baseline_knn_single_ghi -- same "3x more rows/wider window" cause
+    # documented in paper_extension_notes.md for the 5min case). Blindly
+    # setting it to cfg.accelerator clobbered that explicit pin back to
+    # "cuda" whenever a real GPU was visible (--workers 1), reproducing the
+    # exact same OOM the config's own cpu pin existed to avoid.
+    if cfg.accelerator == "cpu":
+        cfg.baseline.knn_cache_device = "cpu"
     device = torch.device(cfg.accelerator)
     targets = active_targets()
     n_q = cfg.model.n_quantiles
@@ -380,14 +418,29 @@ def disaggregate_test_set(
             # true: [N, 4]                (y_load, y_pv, mask, y_net_demand)
 
             t_per_batch = pred.shape[0] // dataset.num_nodes
+            # PyG's Batch.from_data_list concatenates GRAPH-major (all
+            # num_nodes rows of time-slice 0, then all num_nodes rows of
+            # time-slice 1, ...), so the flat dim decomposes as
+            # (t_per_batch, num_nodes), not (num_nodes, t_per_batch).
+            # reshape(num_nodes, t_per_batch, F) silently scrambled which
+            # household each per-household row represented whenever
+            # cfg.train.batch_size != dataset.num_nodes (true for every
+            # run -- confirmed via a direct check against raw gold-layer
+            # inverter_w: a reshape(num_nodes, t_per_batch, ...) row
+            # claimed 47,160W for a household whose real value at that
+            # timestamp was 300W). Pooled metrics (metrics_long.csv) were
+            # unaffected -- pred/true stay correctly paired per flat
+            # element either way, and pooling is order-invariant -- but
+            # every per-household row (metrics_per_household.csv) was a
+            # scrambled composite of several real households' timesteps.
             pred_chunks.append(
-                pred.reshape(dataset.num_nodes, t_per_batch, n_q * len(targets))
-                .permute(0, 2, 1)  # → [num_nodes, n_q * len(targets), t_per_batch]
+                pred.reshape(t_per_batch, dataset.num_nodes, n_q * len(targets))
+                .permute(1, 2, 0)  # → [num_nodes, n_q * len(targets), t_per_batch]
                 .cpu()
             )
             true_chunks.append(
-                true.reshape(dataset.num_nodes, t_per_batch, 4)
-                .permute(0, 2, 1)  # → [num_nodes, 4, t_per_batch]
+                true.reshape(t_per_batch, dataset.num_nodes, 4)
+                .permute(1, 2, 0)  # → [num_nodes, 4, t_per_batch]
                 .cpu()
             )
 

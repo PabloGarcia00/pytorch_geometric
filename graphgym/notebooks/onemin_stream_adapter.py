@@ -68,6 +68,7 @@ Usage:
     five_min = load_real_oneminute("08F9E07960A5-P1", cadence_minutes=5)
     pv_5min = load_real_pv_ground_truth("FDF49722")
 """
+import os
 import sys
 from pathlib import Path
 
@@ -82,10 +83,11 @@ GOLD_LAYER_5MIN = (
     "fleet_gold_layer_5min.parquet"
 )
 
-RAW_ROOT = Path(
-    "/home/sagemaker-user/custom-file-systems/efs/fs-0e26e28a2c1df7f40/"
-    "raw-data-earne/earne_v2-data"
-)
+RAW_ROOT = Path(os.environ.get(
+    "EARNE_RAW_ROOT",
+    "/mnt/custom-file-systems/efs/fs-0e26e28a2c1df7f40/"
+    "raw-data-earne/earne_v2-data",
+))
 SMARTMETER_DIR = RAW_ROOT / "Smartmeter-P1-data"
 SOLAR_DIR = RAW_ROOT / "Solar-data"
 META_DATA_PATH = RAW_ROOT / "meta_data.csv"

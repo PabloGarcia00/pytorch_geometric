@@ -31,6 +31,7 @@ Usage:
     python notebooks/held_out_metrics.py --workers 64
 """
 import argparse
+import fnmatch
 import multiprocessing
 import os
 import sys
@@ -58,6 +59,7 @@ from calculate_metrics import (
     RowTimeout,
     _init_worker,
     _load_state_dict,
+    _merge_and_write,
     _strat_fields,
     discover_manifest,
     prune_metrics,
@@ -157,10 +159,13 @@ def disaggregate_held_out_set(
     cfg.accelerator = "cuda" if torch.cuda.is_available() else "cpu"
     # baseline_knn.py reads cfg.baseline.knn_cache_device independently of
     # cfg.accelerator (default "cuda") -- see calculate_metrics.py's
-    # disaggregate_test_set() for the full explanation. baseline_knn is
-    # already in NODE_LOCKED_MODEL_TYPES so it never reaches this function
-    # today, but pin defensively in case that changes.
-    cfg.baseline.knn_cache_device = cfg.accelerator
+    # disaggregate_test_set() for the full explanation, including why this
+    # only downgrades to CPU and never upgrades an explicit per-config CPU
+    # pin back to CUDA. baseline_knn is already in NODE_LOCKED_MODEL_TYPES
+    # so it never reaches this function today, but pin defensively (and
+    # keep this mirroring calculate_metrics.py's fix) in case that changes.
+    if cfg.accelerator == "cpu":
+        cfg.baseline.knn_cache_device = "cpu"
     device = torch.device(cfg.accelerator)
     targets = active_targets()
     n_q = cfg.model.n_quantiles
@@ -191,14 +196,18 @@ def disaggregate_held_out_set(
             pred, true = model(batch)  # (pred, true) per GraphGymModule.forward()
 
             t_per_batch = pred.shape[0] // dataset.num_nodes
+            # Same graph-major-batching fix as calculate_metrics.py's
+            # disaggregate_test_set() -- see its comment for the full
+            # explanation and verification. Pooled metrics were
+            # unaffected; per-household rows were scrambled.
             pred_chunks.append(
-                pred.reshape(dataset.num_nodes, t_per_batch, n_q * len(targets))
-                .permute(0, 2, 1)
+                pred.reshape(t_per_batch, dataset.num_nodes, n_q * len(targets))
+                .permute(1, 2, 0)
                 .cpu()
             )
             true_chunks.append(
-                true.reshape(dataset.num_nodes, t_per_batch, 4)
-                .permute(0, 2, 1)
+                true.reshape(t_per_batch, dataset.num_nodes, 4)
+                .permute(1, 2, 0)
                 .cpu()
             )
 
@@ -251,7 +260,21 @@ def compute_held_out_metrics(row: pd.Series) -> tuple[dict, list[dict], int] | N
 
     strat = _strat_fields(row)
     household_records = []
+    mask = true[:, 2, :]
     for i, uid in enumerate(user_ids):
+        # A held-out household with zero valid (unmasked) val+test
+        # timesteps -- confirmed real, not a bug: e.g. households
+        # ['135','15','2','25','44','5','6','78','82'] have no supervised
+        # data in this window at all for several configs. The pooled call
+        # above is unaffected (plenty of other households carry it), but
+        # DisaggregationMetrics.all() on a single all-empty-mask row calls
+        # np.max() on a zero-size array and raises, taking down this
+        # entire run's per-household scoring (and, before this fix, the
+        # whole row via the caller's try/except). sundael_metrics.py's
+        # build_true() already drops exactly this case the same way --
+        # mirror that here instead of crashing.
+        if mask[i].sum() == 0:
+            continue
         household_metrics = DisaggregationMetrics.all(
             true[i : i + 1].numpy(), pred[i : i + 1].numpy(),
             targets=targets, n_quantiles=n_q, q50_idx=q50_idx,
@@ -325,6 +348,18 @@ def parse_args() -> argparse.Namespace:
         help="Per-row wall-clock timeout in seconds (SIGALRM) — a row exceeding "
              "this is reported as TIMEOUT and skipped rather than blocking the batch.",
     )
+    parser.add_argument(
+        "--run-name-glob", type=str, default=None,
+        help="Only score runs whose run_name matches this glob (fnmatch syntax) — "
+             "mirrors calculate_metrics.py's own --run-name-glob, so a single cell "
+             "(e.g. 'res_eval_*_5min_dualmask') can be held-out-scored without "
+             "re-running the full manifest. Default: no filter (unchanged behavior).",
+    )
+    parser.add_argument(
+        "--seeds", type=str, default=None,
+        help="Comma-separated seed list (e.g. '1,2') — only score these seeds, "
+             "mirrors calculate_metrics.py's own --seeds.",
+    )
     return parser.parse_args()
 
 
@@ -333,6 +368,16 @@ if __name__ == "__main__":
     args = parse_args()
     manifest = discover_manifest()
     print(f"Discovered {len(manifest)} runs across {manifest['sweep'].nunique()} sweeps")
+
+    if args.run_name_glob:
+        manifest = manifest[
+            manifest["run_name"].apply(lambda n: fnmatch.fnmatch(n, args.run_name_glob))
+        ]
+        print(f"--run-name-glob {args.run_name_glob!r}: {len(manifest)} runs match")
+    if args.seeds:
+        wanted = {int(x) for x in args.seeds.split(",")}
+        manifest = manifest[manifest["seed"].isin(wanted)]
+        print(f"--seeds {sorted(wanted)}: {len(manifest)} runs match")
 
     runnable = manifest[
         manifest["ckpt_path"].notna()
@@ -404,14 +449,23 @@ if __name__ == "__main__":
     if no_held_out:
         print(f"Skipping {no_held_out} runs — no held-out users for that config")
 
+    scoped = bool(args.run_name_glob)
+
     df_long = pd.DataFrame(records)
     if df_long.empty:
         print("No runs were scored against held-out households — nothing to report.")
     else:
         df_long = df_long.sort_values(["_order", "target", "metric"]).drop(columns="_order")
-        df_long.to_csv("notebooks/held_out_metrics_long.csv", index=False)
+        merged_long = _merge_and_write(df_long, "notebooks/held_out_metrics_long.csv", scoped)
+        print(
+            f"[OK] wrote notebooks/held_out_metrics_long.csv ({len(merged_long)} rows total, "
+            f"{len(df_long)} from this run{' — merged, not overwritten' if scoped else ''})"
+        )
 
-        df = df_long.pivot_table(
+        # wide: pivoted from the merged frame, not just this run's rows, so a
+        # scoped run's wide.csv still reflects everything else too (mirrors
+        # calculate_metrics.py's own metrics_wide.csv regeneration).
+        df = merged_long.pivot_table(
             index="metric",
             columns=["target", "sweep", "run_name"],
             values="value",
@@ -429,8 +483,12 @@ if __name__ == "__main__":
         df_household = df_household.sort_values(
             ["sweep", "run_name", "seed", "user_id", "target", "metric"]
         )
-        df_household.to_csv("notebooks/held_out_metrics_per_household.csv", index=False)
+        merged_household = _merge_and_write(
+            df_household, "notebooks/held_out_metrics_per_household.csv", scoped
+        )
         print(
-            f"[OK] wrote notebooks/held_out_metrics_per_household.csv ({len(df_household)} rows, "
-            f"{df_household['run_name'].nunique()} runs, {df_household['user_id'].nunique()} households)"
+            f"[OK] wrote notebooks/held_out_metrics_per_household.csv ({len(merged_household)} rows, "
+            f"{merged_household['run_name'].nunique()} runs, "
+            f"{merged_household['user_id'].nunique()} households"
+            f"{' — merged, not overwritten' if scoped else ''})"
         )

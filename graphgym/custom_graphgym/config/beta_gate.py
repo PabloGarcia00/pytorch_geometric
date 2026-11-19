@@ -16,5 +16,12 @@ def set_cfg_beta_gate(cfg):
     cfg.beta_gate = CN()
     cfg.beta_gate.solar_weight = 1.0
     cfg.beta_gate.gate_weight = 1.0
-    cfg.beta_gate.daytime_threshold = 0.005
+    # Same fix as cfg.baseline.cvae_daytime_threshold (custom_graphgym/config/
+    # baseline.py) -- 0.005 worked out to ~245W, ~5x the EDA repo's 50W
+    # SOLAR_THRESHOLD_W floor. No live config trains with earne_beta_gate_loss
+    # yet, so there's no dataset cache of this head's own to compute an exact
+    # fraction from; this borrows the single/15-min CVAE scale
+    # (datasets/earne_cvae, range 49080W) as a best-effort approximation so
+    # the two gate implementations don't silently diverge again.
+    cfg.beta_gate.daytime_threshold = 0.0010187449
     cfg.beta_gate.pv_eps = 0.001

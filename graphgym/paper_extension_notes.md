@@ -166,6 +166,52 @@ architectural/loss-mechanical.
   `knn_cache_device` (GPU by default — profiled ~9.7GB at window-mode width on the full dataset,
   comfortably GPU-resident; CPU fallback available for larger populations).
 
+### Sundael baseline (physics, no training)
+- External, non-trained reference: a SunDance-derived (Chen & Irwin, 2017) per-household physics
+  disaggregator, vendored at `third_party/sundael/` (MPL-2.0). No gradient training, no learned
+  weights shared across households — every household gets its own closed-form fit, seen or
+  held-out alike, so it has nothing to overfit to the training population in the first place.
+- Per household: `scipy.minimize` (L-BFGS-B) fits 5 parameters (baseline offset, effective panel
+  size, tilt, orientation, temperature-derating coefficient) against a theoretical-maximum-
+  generation curve built from `pvlib` sun position (altitude/azimuth/airmass) and a simplified
+  atmospheric-irradiance model (Meinel & Meinel, 1976) — input is net load (export − import)
+  only, single-channel by construction.
+- Two reference-irradiance variants, same fitted geometry:
+  - `clearsky` — assumes a cloudless sky everywhere (ratio ≡ 1); no weather signal at all.
+  - `ref` — rescales the clear-sky curve by an empirical cloud-cover correction, estimated
+    **fleet-wide, leave-one-out** (a household's own true export never enters its own
+    correction factor).
+- A safety clamp forces the generation estimate ≥ the household's own observed export (can't
+  export more than was generated); self-consumption is then split via a rule-based/residual blend.
+
+**Why "fleet-wide, leave-one-out," not per-postal-code**: the natural design (average nearby
+households' export/theoretical ratio) degenerates for the ~37% of households alone in their
+2-digit postal-code area — the "neighbor average" becomes that household's own export, leaking
+its answer back in as a supposedly independent weather signal. Pooling fleet-wide instead (NL is
+small; weather correlates well past postal-code resolution) and excluding the target household
+removes the leak *and* improved accuracy outright (RMSE −15% seen, −10% held-out vs. the
+per-area version) — the small-neighborhood average was simply too noisy on its own, circularity
+aside.
+
+**Results** (PV target, val+test window, pooled RMSE):
+
+| variant     | seen RMSE | seen R² | held-out RMSE | held-out R² |
+|---|---|---|---|---|
+| `clearsky`  | 858.3 W   | 0.872   | 971.2 W        | 0.780       |
+| `ref`       | 537.3 W   | 0.909   | 588.4 W        | 0.838       |
+
+`ref` places **3rd of 8 methods overall** (behind CVAE 414.7W and KNN 496.2W; ahead of
+MLP/LSTM/Linear/GNN/SVR) — the right number to cite as "the physics-only reference" result.
+
+**CVAE vs. Sundael(`ref`), paired per household** (n=62, same households/timesteps,
+`cvae_vs_sundael_per_household.csv`): CVAE RMSE 395.3W vs. Sundael 478.4W pooled; paired
+Wilcoxon p=0.00036 (mean Δ −39.0W, median Δ −14.2W, CVAE better on 40/62 households). Two
+structured patterns, not just a uniform win:
+- **Capacity-dependent**: win margin correlates −0.83 with household capacity — CVAE's edge is
+  concentrated in large installations; Sundael is competitive-to-better on small/mid-size ones.
+- **Weather-dependent**: CVAE's edge shrinks from +28.7% (cloudy days) to +9.3% (clear days) —
+  largest exactly where a physics-only clear-sky-anchored model should struggle most.
+
 ### Training setup (shared across all 7 models)
 - **Loss**: masked pinball (quantile) loss per selected target (`cfg.model.predict_targets`,
   default PV-only, optionally load+PV), summed across targets. GNN/MLP/LSTM/Linear/SVR/KNN all
@@ -456,61 +502,75 @@ hypothetical design.
 
 ---
 
-## Time-axis sweep: 15-min / 5-min / pseudo 1-min inference (planned design)
+## Time-axis sweep: 15-min / 5-min / pseudo-1-min real-time disaggregation — RESULTS
+
+Final design (the full val+test range was not wall-clock feasible — stratified to two
+representative calendar months, January + June, instead; 3 seeds, full fleet, all 7 archs):
 
 ```
-TIME-AXIS SWEEP  (7 archs: CVAE, LSTM, GNN, MLP, Linear, SVR, KNN)
+TIME-AXIS SWEEP  (7 archs x 3 seeds x {January, June})
 │
-├── A. 15-min resolution ........................ DONE
-│       train @15-min -> infer @15-min
-│
-├── B. 5-min resolution ......................... seed 0 DONE
-│   │   train @5-min (seq_len=288)               seeds 1,2 TODO (all 7 archs)
-│   │
-│   └── 5-min checkpoint (seed s)  ── FROZEN MASTER, never modified
-│           │
-│           ├── copy 1 ──> C1. PSEUDO 1-MIN, FROZEN WEIGHTS
-│           │        │      no retraining; 5-min-optimised params
-│           │        │      input: mixed window (283x5-min + 5x1-min)
-│           │        │      predict every 1-min tick
-│           │        │      score at 5-min-aligned ticks (true PV only there)
-│           │        │      -> "how robust is 5-min training to 1-min input?"
-│           │        │
-│           │        └── (already built: streaming_harness.py,
-│           │             cadence_robustness_eval_real.py; needs all 7 archs
-│           │             + seeds 1,2)
-│           │
-│           └── copy 2 ──> C2. PSEUDO 1-MIN + ONLINE FINE-TUNING
-│                    │      same mixed-window input, weights adapt
-│                    │
-│                    ├── every 5th tick (true PV arrives):
-│                    │      1. compute loss vs true PV
-│                    │      2. fine-tune step(s) on recent window(s)
-│                    │      3. updated weights used for next 1-min ticks
-│                    │
-│                    ├── knobs: which params (all / head-only / LayerNorm),
-│                    │          lr, steps per update, replay buffer size
-│                    │
-│                    └── score at 5-min ticks, using PRE-update prediction
-│                        (predict -> reveal truth -> update; no leakage)
-│                        -> "does adapting recover the cadence-mismatch gap?"
-│
-└── C. Pseudo 1-min (both variants)  ─────────── compared against A and B
+├── 15-min  (native, full test range)  ── reference point only, not directly paired below
+├── 5-min   (native, Jan+June)         ── CONTROL
+├── pseudo-1-min, FROZEN weights       ── ZERO-SHOT  (5-min checkpoint, never modified)
+└── pseudo-1-min, ONLINE FINE-TUNED    ── prequential: predict -> reveal truth -> update
 
-METRICS PER LEAF: RMSE / NRMSE / R2 / Coverage  (+ latency P50/95/99 for C1, C2)
-RESULT TABLE:  arch x {15-min, 5-min, 1-min frozen, 1-min finetuned} x seed
+mixed-cadence window: 283x5-min history + 5x1-min most-recent ticks, predicts every
+1-min tick, SCORED only at 5-min-aligned ticks (PV ground truth is 5-min native).
+KNN: no fine-tuned variant (no gradient weights to adapt).
 ```
 
-Design notes:
-- **Fine-tuning leakage**: for C2, each prediction must be made before that tick's true PV is used
-  for the update (prequential evaluation). Otherwise the fine-tuned numbers are inflated.
-- **Fine-tuning applicability**: only gradient-trained models (CVAE, LSTM, GNN, MLP, Linear, SVR
-  heads) can be fine-tuned. KNN has no weights, so its C2 analogue is to grow the reference set.
-  Linear and SVR are per-node, so they can only use the training-population households.
-- **Cost**: CVAE and LSTM are the slow ones. Fine-tuning every 5th tick on CPU at ~15 s per batch
-  may not meet the real-time budget, so C2 probably needs a GPU or a head-only update.
-- **Seeds**: C1 and C2 both need the seed 1 and 2 checkpoints from B, so those runs block the
-  full table.
+**Accuracy** (RMSE, % change vs. 5-min control):
+
+| arch   | 5-min (W) | 1-min zero-shot | 1-min fine-tuned |
+|---|---|---|---|
+| cvae   | 364.7 | +6.3%  | +1.6%  |
+| gnn    | 693.0 | −0.7%  | +12.4% |
+| lstm   | 632.4 | +2.1%  | −7.1%  |
+| mlp    | 605.3 | +0.8%  | +18.4% |
+| linear | 650.6 | +3.9%  | +19.5% |
+| svr    | 828.4 | +2.2%  | −5.5%  |
+| knn    | 440.8 | +8.7%  | n/a    |
+
+**Latency** (median ms/tick; pseudo-1-min cost includes the mixed-window rebuild, not just
+the forward pass — see `time_axis_latency_bench.py`):
+
+| arch   | 15-min | 5-min | pseudo-1-min |
+|---|---|---|---|
+| linear | 0.41  | 0.50  | 6.67  |
+| svr    | 0.50  | 0.61  | 3.04  |
+| lstm   | 0.89  | 1.17  | 3.59  |
+| mlp    | 0.78  | 1.15  | 6.23  |
+| cvae   | 2.24  | 3.90  | 7.31  |
+| gnn    | 4.95  | 6.30  | 9.51  |
+| knn    | 15.62 | 48.65 | 50.59 |
+
+**Statistical backing** (`lme4_mixed_effects_analysis.ipynb` §12 — paired *across
+architectures*, n=7 or n=6 excl. KNN for fine-tuned contrasts; this data has no per-household
+column, so the crossed-random-effects approach used everywhere else in that notebook doesn't
+apply here — a materially weaker-powered test than this project's n=62-household tests):
+
+| contrast | mean Δ (W) | p (Wilcoxon) | p (Holm, 3-contrast family) |
+|---|---|---|---|
+| zero-shot vs. 5-min control  | +17.0 | 0.031 | 0.094 (n.s.) |
+| fine-tuned vs. 5-min control | +39.9 | 0.313 | 0.625 (n.s.) |
+| fine-tuned vs. zero-shot     | +26.5 | 0.438 | 0.625 (n.s.) |
+
+**Takeaways**:
+- Zero-shot degradation under mixed-cadence 1-min input is small and consistent (−0.7% to +8.7%)
+  across every architecture — the window design alone is a reasonably robust zero-shot
+  adaptation, though the fleet-wide effect doesn't survive correction given the small (n=7)
+  family.
+- Online fine-tuning is **not a reliable fix** — helps only LSTM and SVR, neutral for CVAE,
+  actively hurts GNN/MLP/Linear (+12-20%), and the fine-tuned-vs-zero-shot contrast isn't
+  significant fleet-wide either. Don't present it as a general-purpose remedy without this
+  caveat.
+- KNN needs no fine-tuning but is by far the most expensive to serve at every resolution —
+  relevant if 1-min-cadence deployment, not just accuracy, is the actual constraint.
+- If this sweep becomes a headline result rather than supporting evidence, re-running it with
+  per-household scoring (currently pooled-only) would unlock the same n=62-household
+  mixed-model machinery used for every other claim in this project, instead of the n=6-7
+  architecture-paired test used here.
 
 ---
 

@@ -1,0 +1,246 @@
+accelerator: auto
+baseline:
+  cvae_daytime_threshold: 0.005
+  cvae_decoder_dim: 64
+  cvae_dropout: 0.1
+  cvae_gate_weight: 1.0
+  cvae_hidden_dim: 64
+  cvae_kl_weight: 0.1
+  cvae_latent_dim: 32
+  cvae_num_layers: 2
+  cvae_pv_eps: 0.001
+  cvae_solar_weight: 1.0
+  knn_cache_device: cpu
+  knn_distance: euclidean
+  knn_feature_mode: window_calendar
+  knn_k: 20
+  lstm_dropout: 0.1
+  lstm_hidden_dim: 32
+  lstm_layers: 1
+  mlp_hidden_dim: 128
+  svr_gamma: 1.0
+  svr_rff_dim: 256
+  svr_seed: 0
+benchmark: false
+bn:
+  eps: 1.0e-05
+  mom: 0.1
+cfg_dest: config.yaml
+conv1d_kernel_size: 47
+conv1d_weather_kernel_size: 7
+custom_metrics:
+- earne_mae_load
+- earne_mae_pv
+dataset:
+  cache_load: false
+  cache_save: false
+  dir: datasets/earne_dual_ghi
+  edge_dim: 128
+  edge_encoder: false
+  edge_encoder_bn: true
+  edge_encoder_name: Bond
+  edge_message_ratio: 0.8
+  edge_negative_sampling_ratio: 1.0
+  edge_train_mode: all
+  encoder: true
+  encoder_bn: true
+  encoder_dim: 128
+  encoder_name: db
+  format: earne_loader_new
+  label_column: none
+  label_table: none
+  location: local
+  name: earne_baseline_mlp_dual_nomask_ghi
+  node_encoder: false
+  node_encoder_bn: true
+  node_encoder_name: Atom
+  remove_feature: false
+  resample_disjoint: false
+  resample_negative: false
+  shuffle_split: false
+  split:
+  - 0.8
+  - 0.1
+  - 0.1
+  split_mode: random
+  task: graph
+  task_type: regression
+  to_undirected: false
+  transductive: false
+  transform: none
+  tu_simple: true
+devices: 1
+earne_data:
+  dual_agg: concat
+  dual_read: true
+  end_date: '2026-04-03'
+  energy_norm_mode:
+    consumption: log1p
+    generation: ihs
+    load: log1p
+    net_demand: ihs
+    pv: ihs
+  filter_ids: []
+  filter_zips: []
+  gold_data: /mnt/custom-file-systems/efs/fs-0e26e28a2c1df7f40/eda-gold-layer/fleet_gold_layer_15min.parquet
+  graph_mode: spatial_knn
+  k_neighbors: 0
+  lambda_graph: 0.25
+  mask_physics_impossible: false
+  max_nodes: 0
+  processed_root: datasets/earne_dual_ghi
+  require_full_span: true
+  start_date: '2023-04-03'
+  use_topk: true
+  weather_features:
+  - temperature_2m_om_mean
+  - shortwave_radiation_om_mean
+  - cloud_cover_low_om_mean
+  weather_mode: true
+  weather_norm_mode:
+    all_features: znorm
+  zipcode_coords: ../../exploratory-data-analysis/assets/zipcode_coordinate.csv
+gnn:
+  act: relu
+  agg: add
+  att_final_linear: false
+  att_final_linear_bn: false
+  att_heads: 4
+  batchnorm: false
+  clear_feature: false
+  dim_inner: 64
+  dropout: 0.1
+  head: graph
+  keep_edge: 1.0
+  l2norm: false
+  layer_type: gatconv
+  layers_mp: 0
+  layers_post_mp: 3
+  layers_pre_mp: 0
+  msg_direction: single
+  normalize_adj: false
+  self_msg: concat
+  skip_every: 1
+  stage_type: stack
+gpu_mem: false
+mem:
+  inplace: false
+metric_agg: argmin
+metric_best: loss
+model:
+  dim_in: 2
+  edge_decoding: dot
+  edge_encoder_name: none
+  graph_pooling: add
+  head_name: earne_quantile
+  hidden_channels: 64
+  loss_fun: earne_loss
+  match_upper: true
+  n_quantiles: 3
+  node_encoder_name: baseline_mlp_temporal
+  predict_targets:
+  - pv
+  quantiles:
+  - 0.1
+  - 0.5
+  - 0.9
+  seq_len: 96
+  size_average: mean
+  thresh: 0.5
+  type: earne_network
+num_threads: 6
+num_workers: 0
+optim:
+  base_lr: 0.001
+  lr_decay: 0.1
+  max_epoch: 200
+  momentum: 0.9
+  optimizer: adam
+  scheduler: warmup_cos
+  steps:
+  - 30
+  - 60
+  - 90
+  weight_decay: 0.0005
+out_dir: results/baseline_mlp_dual_nomask_ghi_grid_sweep_weather_only
+print: both
+round: 4
+seed: 0
+share:
+  dim_in: 1
+  dim_out: 1
+  num_splits: 1
+st_caps:
+  M: 8
+  M_prime: 128
+  R: 3
+  decoder_e:
+    layers:
+    - 128
+    - 256
+    - 1024
+    - 512
+  decoder_s:
+    layers:
+    - 512
+    - 256
+    - 1024
+    - 512
+    - 256
+  lambda_L: 1.0
+  lambda_PV: 1.0
+  lambda_S: 1.0
+  lambda_SC: 0.1
+  lambda_graph: 0.25
+  m: 35
+  m_prime: 45
+  n_user: 40
+  q: 85
+  routing_iterations: 3
+tensorboard_agg: true
+tensorboard_each_run: false
+train:
+  auto_resume: false
+  batch_size: 32
+  ckpt_clean: true
+  ckpt_period: 10
+  crossing_weight: 0.05
+  early_stopping:
+    enable: true
+    mode: min
+    monitor: val_loss
+    patience: 10
+    save_last: true
+  enable_ckpt: true
+  epoch_resume: -1
+  epochs: 100
+  eval_period: 1
+  iter_per_epoch: 32
+  limit_batches: 0
+  mode: earne_train
+  neighbor_sizes:
+  - 20
+  - 15
+  - 10
+  - 5
+  node_per_graph: 32
+  physics_weight: 0.0
+  radius: extend
+  sample_node: false
+  sampler: full_batch
+  skip_train_eval: false
+  train_split: 0.7
+  val_split: 0.85
+  walk_length: 4
+  wandb:
+    project: earne
+    run_name: ''
+  warmup:
+    enable: true
+    epochs: 10
+val:
+  node_per_graph: 32
+  radius: extend
+  sample_node: false
+  sampler: full_batch
+view_emb: false

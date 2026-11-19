@@ -1,0 +1,3 @@
+.conda-lme4/
+.conda-sundael/
+*.csv.lock

@@ -85,7 +85,7 @@ def _patched_load_cfg(cfg_obj, args):
 
 calculate_metrics.load_cfg = _patched_load_cfg
 
-PANEL_MODELS = ["CVAE", "MLP", "KNN"]
+PANEL_MODELS = ["CVAE", "KNN"]
 DUAL_NOMASK_WX_OFF_RUNS = {
     "CVAE": "baseline_cvae_dual_nomask-wx=False",
     "MLP": "baseline_mlp_dual_nomask-wx=False",
@@ -122,8 +122,12 @@ def run() -> None:
     global _target_uids
     manifest = discover_manifest()
 
-    uids = select_3_households(PANEL_MODELS)
-    print(f"3 households (median-RMSE window, pooled across {PANEL_MODELS}): {uids}")
+    # Fixed selection (reproducing the existing Fig. 4 PDF's exact segments
+    # after the CVAE 50W-threshold fix/rescore shifted median-RMSE rankings
+    # -- the auto-selected households/days would otherwise move) instead of
+    # select_3_households(PANEL_MODELS).
+    uids = ["116", "87", "52"]
+    print(f"3 households (fixed, reproducing prior Fig. 4 selection): {uids}")
 
     # One restricted (to just these 3 households) full-trajectory inference
     # call per model -- gives every household's full test-split trajectory
@@ -176,38 +180,13 @@ def run() -> None:
     if not starts:
         raise SystemExit("No local-midnight-aligned full day found.")
 
-    # Per household: median-RMSE day, RMSE pooled across all 3 models'
-    # predictions for that one household. Candidate days come from the
-    # reference model's calendar dates; each model's OWN start index for
-    # that same date is looked up via date_to_start (falls back to
-    # skipping a model for that day if it has no data on that date at all).
-    segments = []  # (uid, date_str)
-    for uid in uids:
-        day_rmses = []
-        for s in starts:
-            date_str = ref_ts[s].astimezone(AMSTERDAM).date().isoformat()
-            errs = []
-            for label in PANEL_MODELS:
-                s_label = date_to_start[label].get(date_str)
-                if s_label is None:
-                    continue
-                res = results[label]
-                i = res["user_ids"].index(uid)
-                e = s_label + STEPS_PER_DAY
-                m = res["mask"][i][s_label:e]
-                if not m.any():
-                    continue
-                real = res["real"][i][s_label:e][m]
-                q50 = res["q50"][i][s_label:e][m]
-                errs.append(float(np.sqrt(((real - q50) ** 2).mean())))
-            if len(errs) == len(PANEL_MODELS):  # only consider days every model has data for
-                day_rmses.append((date_str, float(np.mean(errs))))
-        if not day_rmses:
-            raise SystemExit(f"Household {uid}: no date has valid data from every model.")
-        day_rmses.sort(key=lambda x: x[1])
-        date_str = day_rmses[len(day_rmses) // 2][0]
-        segments.append((uid, date_str))
-        print(f"  household {uid}: median-RMSE day = {date_str} (pooled across {PANEL_MODELS})")
+    # Fixed (household, date) segments -- same reproduction rationale as the
+    # fixed uids above, replaces the per-household median-RMSE day loop.
+    # Each date is looked up per model via date_to_start below, not reused
+    # as a shared integer index.
+    segments = [("116", "2026-03-23"), ("87", "2026-03-09"), ("52", "2026-03-02")]
+    for uid, date_str in segments:
+        print(f"  household {uid}: fixed day = {date_str} (reproducing prior Fig. 4 selection)")
 
     # Stitch: for each model, concatenate the 3 segments (each segment uses
     # THAT model's own prediction for its assigned household+date, with
@@ -235,9 +214,10 @@ def run() -> None:
         "steps_per_day": STEPS_PER_DAY,
         "segments": [{"household": uid, "date": date} for uid, date in segments],
         "segment_rule": (
-            "3 households: median pooled RMSE window across "
-            f"{PANEL_MODELS} (metrics_per_household.csv). Per household: "
-            f"median-RMSE local-midnight-aligned day, pooled across {PANEL_MODELS}. "
+            "Fixed (household, date) segments, reproducing the pre-CVAE-"
+            "50W-threshold-fix Fig. 4 selection (originally chosen via "
+            "median pooled RMSE window/day) so the auto-selection's shift "
+            "after the rescore doesn't change which segments are plotted. "
             "Same 3 (household, date) segments reused identically in every panel/model."
         ),
         "panels": panels,
