@@ -756,7 +756,40 @@ def _atomic_write_csv(df: pd.DataFrame, path: str) -> None:
         raise
 
 
-def _merge_and_write(df_new: pd.DataFrame, path: str, scoped: bool) -> pd.DataFrame:
+def _atomic_write_parquet(df: pd.DataFrame, path: str) -> None:
+    """Write df to `path` as parquet, atomically (see _atomic_write_csv).
+
+    metrics_per_household.csv is gitignored (97MB+, too large to track and
+    growing every rescore) but is the primary results source people want
+    versioned, so this is kept as a small (~3MB, zstd-compressed) parquet
+    sibling that IS tracked in git. Object columns get stringified first:
+    accumulated merges over time leave some of them with a mix of actual
+    bool/str Python values that pyarrow's bool-vs-str type inference
+    rejects outright (ArrowInvalid), even though every value stringifies
+    to the same "True"/"False" text pandas' own CSV round-trip would
+    produce anyway.
+    """
+    df = df.copy()
+    for col in df.columns:
+        if df[col].dtype == object:
+            notna = df[col].notna()
+            df.loc[notna, col] = df.loc[notna, col].astype(str)
+
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    fd, tmp_path = tempfile.mkstemp(dir=directory, suffix=".parquet.tmp")
+    os.close(fd)
+    try:
+        df.to_parquet(tmp_path, index=False, compression="zstd")
+        os.replace(tmp_path, path)
+    except Exception:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(tmp_path)
+        raise
+
+
+def _merge_and_write(
+    df_new: pd.DataFrame, path: str, scoped: bool, parquet_path: str | None = None
+) -> pd.DataFrame:
     """Write df_new to `path`, returning the full frame now on disk.
 
     If `scoped` (a --run-name-glob run), merge with whatever's already on
@@ -779,6 +812,14 @@ def _merge_and_write(df_new: pd.DataFrame, path: str, scoped: bool) -> pd.DataFr
     (sweep, run_name, seed, target, metric) key -- a consistency check that
     would only ever fail from a bug in this merge logic itself, not from
     normal use, so it's a hard assert, not a warning.
+
+    If `parquet_path` is given, a parquet mirror is written from the SAME
+    merged frame under the SAME lock, right after the CSV -- two parallel
+    scoped runs (e.g. different GPUs/sweeps) each merge-and-write under the
+    lock in some order, and without sharing that lock the parquet writes
+    could land in the opposite order from the CSV writes, leaving the
+    "smaller" merge's parquet clobbering the other's rows even though the
+    CSV ended up correct.
     """
     with _locked(path):
         if not scoped or not Path(path).exists():
@@ -813,6 +854,8 @@ def _merge_and_write(df_new: pd.DataFrame, path: str, scoped: bool) -> pd.DataFr
                 )
 
         _atomic_write_csv(merged, path)
+        if parquet_path is not None:
+            _atomic_write_parquet(merged, parquet_path)
         return merged
 
 
@@ -965,11 +1008,17 @@ if __name__ == "__main__":
             ["sweep", "run_name", "seed", "user_id", "target", "metric"]
         )
         merged_household = _merge_and_write(
-            df_household, "notebooks/metrics_per_household.csv", scoped
+            df_household, "notebooks/metrics_per_household.csv", scoped,
+            parquet_path="notebooks/metrics_per_household.parquet",
         )
         print(
             f"[OK] wrote notebooks/metrics_per_household.csv ({len(merged_household)} rows, "
             f"{merged_household['run_name'].nunique()} runs, "
             f"{merged_household['user_id'].nunique()} households"
             f"{' — merged, not overwritten' if scoped else ''})"
+        )
+        print(
+            "[OK] wrote notebooks/metrics_per_household.parquet "
+            f"({os.path.getsize('notebooks/metrics_per_household.parquet') / 1e6:.1f} MB, "
+            "git-tracked mirror of the CSV above)"
         )

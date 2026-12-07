@@ -37,3 +37,4 @@ uv.lock
 
 !torch_geometric/data/
 !test/data/
+!graphgym/notebooks/metrics_per_household.parquet
